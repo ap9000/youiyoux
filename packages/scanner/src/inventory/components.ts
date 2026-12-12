@@ -7,10 +7,11 @@
  */
 import { readFile } from "node:fs/promises";
 import { join, posix } from "node:path";
+import { setImmediate } from "node:timers/promises";
 import type { SgNode } from "@ast-grep/napi";
 import type { ResolvedSymbol } from "../graph.ts";
 import type { InventoryDefinition, InventoryPrimitive, PropValue } from "@youiyoux/core";
-import { byPosition, escapeRegExp, unquote, type ModuleInfo } from "../parse.ts";
+import { byPosition, unquote, type ModuleInfo } from "../parse.ts";
 import { propsOf, resolveTag } from "../usage.ts";
 import { packageOf, pathAliases, readProject, type ProjectPass } from "./collect.ts";
 import { classValueOf, jsxClassAttribute, parseExpression } from "./classes.ts";
@@ -192,7 +193,11 @@ const literalProps = (props: Readonly<Record<string, PropValue>>): Record<string
 /** Every place each definition is rendered, by `${file}#${export}`. */
 async function sitesOf(pass: ProjectPass): Promise<Map<string, ComponentSite[]>> {
   const sites = new Map<string, ComponentSite[]>();
-  const add = (key: string, site: ComponentSite): void => void sites.set(key, [...(sites.get(key) ?? []), site]);
+  const add = (key: string, site: ComponentSite): void => {
+    const list = sites.get(key);
+    if (list) list.push(site);
+    else sites.set(key, [site]);
+  };
   for (const module of [...pass.modules.values()].filter((m): m is ModuleInfo => m !== null && m.lang !== "css").sort((a, b) => a.file.localeCompare(b.file))) {
     const astro = pass.astro.get(module.file);
     if (astro) {
@@ -216,35 +221,56 @@ async function sitesOf(pass: ProjectPass): Promise<Map<string, ComponentSite[]>>
   return sites;
 }
 
-/** Class sites use the same certain-class parser as inventory. */
-async function classSites(pass: ProjectPass, block: string): Promise<ComponentSite[]> {
-  const sites: ComponentSite[] = [];
+/** Index all kit members together. Rewalking the native syntax trees once per CSS
+ * class can allocate millions of node handles before the event loop runs again. */
+async function classSites(pass: ProjectPass): Promise<Map<string, ComponentSite[]>> {
+  const sites = new Map<string, ComponentSite[]>();
+  for (const { entry } of pass.definitions.values()) {
+    if (entry.kind === "class") sites.set(entry.name.replace(/^\./, ""), []);
+  }
+  if (!sites.size) return sites;
+  const record = (classes: string[], makeSite: () => ComponentSite): void => {
+    let site: ComponentSite | undefined;
+    for (const name of new Set(classes)) sites.get(name)?.push(site ??= makeSite());
+  };
+  let visited = 0;
   for (const module of pass.modules.values()) {
     if (!module || module.lang === "css") continue;
     const routes = pass.routes.of(module.file).routes;
     const astro = pass.astro.get(module.file);
     if (astro) {
-      const source = await readFile(join(pass.target.root, module.file), "utf8");
+      const source = (await readFile(join(pass.target.root, module.file), "utf8")).split("\n");
       for (const tag of astro.tags) {
         const classes: string[] = [];
         for (const a of tag.attributes.filter((a) => ["class", "className", "class:list"].includes(a.name))) {
           if ("literal" in a.value) classes.push(...String(a.value.literal).split(/\s+/));
           else classes.push(...classValueOf(await parseExpression(a.value.expression)).certain);
         }
-        if (classes.includes(block)) {
-          const offset = source.split("\n").slice(0, tag.line - 1).join("\n").length + (tag.line > 1 ? 1 : 0) + tag.column - 1;
-          // The element as written, up to its closing tag (or SNIPPET_LINES lines), not the markup after it.
-          const lines = source.slice(offset).split("\n").slice(0, SNIPPET_LINES);
-          const closing = lines.findIndex((l) => l.includes(`</${tag.tag}>`));
-          const selfClosing = /^<[^>]*\/>/.test(lines[0] ?? "");
-          sites.push({ file: module.file, line: tag.line, column: tag.column, routes, props: {}, snippet: dedent(selfClosing ? [lines[0]!.slice(0, lines[0]!.indexOf("/>") + 2)] : closing >= 0 ? [...lines.slice(0, closing), lines[closing]!.slice(0, lines[closing]!.indexOf(`</${tag.tag}>`) + tag.tag.length + 3)] : lines, tag.column - 1) });
-        }
+        record(classes, () => {
+          const lines = source.slice(tag.line - 1, tag.line - 1 + SNIPPET_LINES);
+          lines[0] = lines[0]!.slice(tag.column - 1);
+          const end = `</${tag.tag}>`;
+          const closing = lines.findIndex((l) => l.includes(end));
+          if (/^<[^>]*\/>/.test(lines[0])) {
+            lines.length = 1;
+            lines[0] = lines[0].slice(0, lines[0].indexOf("/>") + 2);
+          } else if (closing >= 0) {
+            lines.length = closing + 1;
+            lines[closing] = lines[closing]!.slice(0, lines[closing]!.indexOf(end) + end.length);
+          }
+          return { file: module.file, line: tag.line, column: tag.column, routes, props: {}, snippet: dedent(lines, tag.column - 1) };
+        });
       }
     } else for (const element of module.jsx) {
-      if (classValueOf(jsxClassAttribute(element.node)).certain.includes(block)) sites.push({ file: module.file, line: element.line, column: element.column, routes, props: literalProps(propsOf(element.node).props), snippet: snippetOf(element.node, element.column) });
+      if (++visited % 512 === 0) await setImmediate();
+      record(classValueOf(jsxClassAttribute(element.node)).certain, () => ({
+        file: module.file, line: element.line, column: element.column, routes,
+        props: literalProps(propsOf(element.node).props), snippet: snippetOf(element.node, element.column),
+      }));
     }
   }
-  return sites.sort(byPosition);
+  for (const list of sites.values()) list.sort(byPosition);
+  return sites;
 }
 
 /** Packages whose functions are never a component's call API: the framework and class helpers. */
@@ -259,20 +285,59 @@ function identityOf(symbol: ResolvedSymbol): string | null {
 
 interface CallIndex {
   readonly bindings: ReadonlyArray<{ module: ModuleInfo; imported: string; local: string; identity: string | null; namespace: string | null }>;
-  readonly calls: ReadonlyMap<string, ReadonlyArray<{ node: SgNode; callee: string }>>;
+  readonly calls: ReadonlyMap<string, ReadonlyMap<string, SgNode[]>>;
+}
+
+/** A direct import or the first member of a namespace. Stop at nested calls:
+ * in notify(x).then(y), only the inner call invokes notify. Copying each
+ * successive callee's text would also retain every prefix of a long chain. */
+function callTargets(node: SgNode | null, names: Set<string>, member?: string): void {
+  if (!node) return;
+  switch (node.kind()) {
+    case "identifier":
+      names.add(node.text());
+      if (member) names.add(`${node.text()}.${member}`);
+      break;
+    case "member_expression":
+      callTargets(node.field("object"), names, node.field("property")?.text());
+      break;
+    case "subscript_expression":
+      callTargets(node.field("object"), names);
+      break;
+    case "ternary_expression":
+      callTargets(node.field("consequence"), names, member);
+      callTargets(node.field("alternative"), names, member);
+      break;
+    case "parenthesized_expression":
+    case "non_null_expression":
+    case "as_expression":
+      callTargets(named(node)[0] ?? null, names, member);
+      break;
+  }
 }
 
 /** Every module's import bindings, resolved once, and its call expressions. */
 async function callIndex(pass: ProjectPass): Promise<CallIndex> {
   const bindings: Array<CallIndex["bindings"][number]> = [];
-  const calls = new Map<string, Array<{ node: SgNode; callee: string }>>();
+  const calls = new Map<string, Map<string, SgNode[]>>();
   for (const module of [...pass.modules.values()].filter((m): m is ModuleInfo => m !== null && m.lang !== "css").sort((a, b) => a.file.localeCompare(b.file))) {
     for (const binding of module.imports) {
       if (binding.typeOnly) continue;
       const resolved = await pass.graph.resolveLocal(module, binding.local);
       bindings.push({ module, imported: binding.imported, local: binding.local, identity: identityOf(resolved), namespace: resolved.kind === "namespace" ? resolved.file : null });
     }
-    calls.set(module.file, module.root.root().findAll({ rule: { kind: "call_expression" } }).map((node) => ({ node, callee: node.field("function")?.text() ?? "" })));
+    if (!module.imports.length) continue;
+    const byName = new Map<string, SgNode[]>();
+    for (const node of module.root.root().findAll({ rule: { kind: "call_expression" } })) {
+      const names = new Set<string>();
+      callTargets(node.field("function"), names);
+      for (const name of names) {
+        const list = byName.get(name);
+        if (list) list.push(node);
+        else byName.set(name, [node]);
+      }
+    }
+    calls.set(module.file, byName);
   }
   return { bindings, calls };
 }
@@ -308,9 +373,7 @@ async function callsOf(pass: ProjectPass, owner: ModuleInfo, index: CallIndex): 
       if (binding.module.file === owner.file) continue;
       const prefix = binding.identity === api.identity ? binding.local : binding.namespace && identityOf(await pass.graph.resolveExport(binding.namespace, name)) === api.identity ? `${binding.local}.${name}` : null;
       if (!prefix) continue;
-      const reference = new RegExp(`(?<![\\w$.])${escapeRegExp(prefix)}(?![\\w$])`);
-      for (const { node, callee } of index.calls.get(binding.module.file) ?? []) {
-        if (!reference.test(callee)) continue;
+      for (const node of index.calls.get(binding.module.file)?.get(prefix) ?? []) {
         const at = node.range().start;
         sites.push({ file: binding.module.file, line: at.line + 1, column: at.column + 1, routes: pass.routes.of(binding.module.file).routes, props: {}, snippet: snippetOf(node, at.column + 1) });
       }
@@ -326,6 +389,7 @@ export async function collectComponents(dir: string, globs: TargetGlobs = {}): P
   const pass = await readProject(target);
   const aliases = await pathAliases(target.root, target.tsconfig);
   const sites = await sitesOf(pass);
+  const classes = await classSites(pass);
   const components: ComponentFacts[] = [];
   const moduleCalls = new Map<string, Awaited<ReturnType<typeof callsOf>>>();
   const index = await callIndex(pass);
@@ -353,7 +417,7 @@ export async function collectComponents(dir: string, globs: TargetGlobs = {}): P
       ownSlots: [...new Set([...(declaration?.text() ?? "").matchAll(/data-slot=["']([a-z][a-z0-9-]*)["']/g)].map((m) => m[1]!))],
       calls: moduleCalls.get(entry.file) ?? [],
       slots: [...new Set([...(module?.source ?? "").matchAll(/data-slot=["']([a-z][a-z0-9-]*)["']/g)].map((m) => m[1]!))],
-      sites: entry.kind === "class" ? await classSites(pass, entry.name.replace(/^\./, "")) : sites.get(key) ?? [],
+      sites: entry.kind === "class" ? classes.get(entry.name.replace(/^\./, "")) ?? [] : sites.get(key) ?? [],
     });
   }
   components.sort((a, b) => a.definition.file.localeCompare(b.definition.file) || a.definition.line - b.definition.line);
