@@ -116,7 +116,10 @@ function runtimeSpecifiersOf(root: SgNode): string[] {
 function dynamicSpecifiersOf(root: SgNode): string[] {
   const specifiers = new Set<string>();
   for (const call of root.findAll({ rule: { kind: "call_expression" } })) {
-    const callee = call.field("function")?.text();
+    const fn = call.field("function");
+    // Reading a member expression here would copy the entire preceding call chain.
+    if (!fn || (fn.kind() !== "identifier" && fn.kind() !== "import")) continue;
+    const callee = fn.text();
     if (callee !== "import" && callee !== "require") continue;
     const args = call.field("arguments")?.children().filter((node) => node.isNamed() && node.kind() !== "comment") ?? [];
     if ((callee === "import" || args.length === 1) && args[0]?.kind() === "string") specifiers.add(unquote(args[0].text()));

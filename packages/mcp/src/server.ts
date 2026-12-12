@@ -26,16 +26,16 @@
  * and site lists default to 10, which keeps a typical lookup near 2 KB.
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { existsSync, realpathSync } from "node:fs";
 import { basename, isAbsolute, join, resolve, sep } from "node:path";
 import { isLibraryId, loadLibrary, MigrationSpec, normalizeRelPath, ruleSlug, type Library, type McpTool } from "@youiyoux/core";
 import { DISCOVER_RULE, DiscoverConstraints, discoverCacheDir, discoverIndexPath, MissingIndexError, readCatalog, searchCatalog, sharedStore, showFromCatalog, type DiscoverHit } from "@youiyoux/discover";
 import { storeLocation, type Store } from "@youiyoux/store";
-import { adoptionRequest, captureScreens, chosenSession, readScreensSpec, screenSlug, collectComponents, findLibraryEntry, renderShots, type ShotsOptions, componentCard, describeIdentity, failedChecks, findContract, formatProps, loadProject, planChange, PROJECT_FILE, ruleRows, ScanCache, scanProject, screenBom, searchElements, searchLibrary, tokenRows, whereUsed, type PlanInput, type Project, type ProjectComponents, type ScanResult } from "@youiyoux/scanner";
+import { adoptionRequest, captureScreens, chosenSession, readScreensSpec, screenSlug, collectComponents, findLibraryEntry, renderShots, type ShotsOptions, componentCard, describeIdentity, failedChecks, findContract, formatProps, loadProject, planChange, PROJECT_FILE, ruleRows, scanProject, screenBom, searchElements, searchLibrary, tokenRows, whereUsed, type PlanInput, type Project, type ProjectComponents, type ScanResult } from "@youiyoux/scanner";
 import { launchBrowser } from "@youiyoux/detect";
 import { behaviourEvidence, behaviourRouteView, BehaviourTargetFilter, decisionsKey, decisionsKeyFile, popupWords, ProposalStore, proposalBrief, RequestStore, requestBrief, runBehaviour, type BehaviourSetup, type ProposalCheck } from "@youiyoux/workflow";
 import { z } from "zod";
+import { serveStdio, type StdioHost } from "./stdio.ts";
 import { findComponents, matchesText, noneFitsText } from "./find-component.ts";
 import { choicesText, renderText, ruleCoversText, swapImpactText, whereUsedText } from "./index-tools.ts";
 import { elementAt, findPlace, placesOf, screenComponents, screensDir } from "./screen-tools.ts";
@@ -45,7 +45,7 @@ interface ServerOptions {
   readonly configPath?: string;
   readonly designRoot?: string;
   readonly productRoot?: string;
-  /** How long a scan stays fresh before a query rescans (ms). */
+  /** How long to reuse a completed scan (ms). */
   readonly scanTtlMs?: number;
   /** The Discover index directory (default: YOUI_DISCOVER_CACHE, else ~/.cache/youiyoux/discover). */
   readonly discoverCache?: string;
@@ -86,17 +86,34 @@ const fail = (error: unknown): ToolResult => {
   return { content: [{ type: "text", text: JSON.stringify({ error: error instanceof Error ? error.message : String(error), ...(Array.isArray(problems) && problems.length > 0 ? { problems } : {}) }) }], isError: true };
 };
 
-/**
- * The project and its scan, both refreshed after the TTL. The project is reloaded through
- * the normal loader, so an edited rule, contract or token is picked up; the shared scan
- * cache keys everything by content and drops derived state when the definitions change.
- */
+/** One result per server. Start the TTL on completion so a slow read cannot
+ * be duplicated while it is running. Failed reads are immediately retryable. */
+class Snapshot<T> {
+  private value?: Promise<T>;
+  private expires = 0;
+
+  read(ttl: number, load: () => Promise<T>): Promise<T> {
+    if (!this.value || Date.now() > this.expires) {
+      this.expires = Infinity;
+      this.value = load().then((result) => {
+        this.expires = Date.now() + ttl;
+        return result;
+      }, (error: unknown) => {
+        this.value = undefined;
+        throw error;
+      });
+    }
+    return this.value;
+  }
+}
+
+type Scanned = { project: Project; scan: ScanResult };
+
 class State {
-  private project: { at: number; value: Promise<Project> } | null = null;
+  private readonly project = new Snapshot<Project>();
   private library: { project: Promise<Project>; value: Promise<Library> } | null = null;
-  private scan: { at: number; project: Promise<Project>; result: Promise<ScanResult> } | null = null;
-  private inventory: { at: number; root: string; value: Promise<ProjectComponents> } | null = null;
-  private readonly cache = new ScanCache();
+  private readonly scan = new Snapshot<Scanned>();
+  private inventory: { root: string; snapshot: Snapshot<ProjectComponents> } | null = null;
   private readonly options: ServerOptions;
 
   constructor(options: ServerOptions) {
@@ -107,17 +124,9 @@ class State {
     return this.options.scanTtlMs ?? DEFAULT_TTL;
   }
 
-  /** The definitions, re-read once they are older than the TTL: an approved, merged rule reaches a running agent without a restart. */
   loadProject(): Promise<Project> {
-    if (!this.project || Date.now() - this.project.at > this.ttl) {
-      const value = loadProject(this.options.projectRoot, { ...(this.options.configPath ? { configPath: this.options.configPath } : {}), ...(this.options.designRoot ? { designRoot: this.options.designRoot } : {}), ...(this.options.productRoot ? { productRoot: this.options.productRoot } : {}) });
-      // A failed load (a half-written definition) is retried on the next call, not cached.
-      value.catch(() => {
-        if (this.project?.value === value) this.project = null;
-      });
-      this.project = { at: Date.now(), value };
-    }
-    return this.project.value;
+    const { projectRoot, configPath, designRoot, productRoot } = this.options;
+    return this.project.read(this.ttl, () => loadProject(projectRoot, { configPath, designRoot, productRoot }));
   }
 
   /** The Library, reloaded with the project after the TTL. */
@@ -127,35 +136,22 @@ class State {
     return this.library.value;
   }
 
-  async scanned(): Promise<{ project: Project; scan: ScanResult }> {
-    const current = this.loadProject();
-    if (!this.scan || this.scan.project !== current || Date.now() - this.scan.at > this.ttl) {
-      this.scan = { at: Date.now(), project: current, result: current.then((project) => scanProject(project, { cache: this.cache })) };
-    }
-    return { project: await current, scan: await this.scan.result };
+  scanned(): Promise<Scanned> {
+    return this.scan.read(this.ttl, async () => {
+      const project = await this.loadProject();
+      // The result owns the current graph. A second, session-long parse cache
+      // would also keep native trees for deleted files and one-off drafts.
+      return { project, scan: await scanProject(project) };
+    });
   }
 
-  /**
-   * The project's own components (inventory pass, no design system needed), re-read after the
-   * TTL. With a youi.project.json, the System and its scan come too.
-   */
-  async components(): Promise<{ components: ProjectComponents; system: { project: Project; scan: ScanResult } | null }> {
+  async components(): Promise<{ components: ProjectComponents; system: Scanned | null }> {
     // No youi.project.json is the common case: the project's own components still answer.
     const system = existsSync(resolve(this.options.configPath ?? join(this.options.projectRoot, PROJECT_FILE))) ? await this.scanned() : null;
     const root = system?.project.root ?? resolve(this.options.productRoot ?? this.options.projectRoot);
-    if (!this.inventory || this.inventory.root !== root || Date.now() - this.inventory.at > this.ttl) {
-      const value = collectComponents(root);
-      value.catch(() => {
-        if (this.inventory?.value === value) this.inventory = null;
-      });
-      this.inventory = { at: Date.now(), root, value };
-    }
-    return { components: await this.inventory.value, system };
-  }
-
-  /** A fresh, focused check through the shared cache (only changed files are re-analysed). */
-  async check(project: Project, options: { overrides?: Record<string, string>; focus: readonly string[] }): Promise<ScanResult> {
-    return scanProject(project, { ...options, cache: this.cache });
+    if (this.inventory?.root !== root) this.inventory = { root, snapshot: new Snapshot() };
+    const components = await this.inventory.snapshot.read(this.ttl, () => collectComponents(root));
+    return { components, system };
   }
 }
 
@@ -266,9 +262,9 @@ export function createServer(options: ServerOptions): McpServer {
       if (code === undefined && !files?.length) throw new Error("pass `code` (with `path`) or `files`");
       const target = normalizeRelPath(path ?? "__youi_check__.tsx");
       if (target.startsWith("..") || isAbsolute(path ?? "")) throw new Error("`path` must be relative to the project root and inside it");
-      // Always a fresh scan of the asked-about files: a check right after an edit must not read a cached result.
+      // Check the requested files directly. Virtual paths and their trees live only for this call.
       const wanted = new Set(code !== undefined ? [target] : files!.map(normalizeRelPath));
-      const result = await state.check(project, { ...(code !== undefined ? { overrides: { [target]: code } } : {}), focus: [...wanted] });
+      const result = await scanProject(project, { ...(code !== undefined ? { overrides: { [target]: code } } : {}), focus: [...wanted] });
       const checked = new Set(result.modules.keys());
       const unchecked = [...wanted].filter((f) => !checked.has(f));
       const violations = result.report.violations.filter((v) => wanted.has(v.file)).map(({ rule, severity, line, column, message, suggestion, file }) => ({ at: `${file}:${line}:${column}`, rule: ruleSlug(rule), severity, message, ...(suggestion ? { suggestion } : {}) }));
@@ -451,8 +447,8 @@ export function createServer(options: ServerOptions): McpServer {
     const project = await state.loadProject().catch(() => null);
     const root = project?.root ?? resolve(options.productRoot ?? options.projectRoot);
     // Behaviour evidence reads the definitions on disk at each check, not the cached project.
-    const fresh = () => loadProject(options.projectRoot, { ...(options.configPath ? { configPath: options.configPath } : {}), ...(options.designRoot ? { designRoot: options.designRoot } : {}), ...(options.productRoot ? { productRoot: options.productRoot } : {}) });
-    const evidence = project && options.behaviourTool ? { behaviour: behaviourEvidence(fresh, options.behaviourTool) } : {};
+    const reload = () => loadProject(options.projectRoot, { ...(options.configPath ? { configPath: options.configPath } : {}), ...(options.designRoot ? { designRoot: options.designRoot } : {}), ...(options.productRoot ? { productRoot: options.productRoot } : {}) });
+    const evidence = project && options.behaviourTool ? { behaviour: behaviourEvidence(reload, options.behaviourTool) } : {};
     return { store: new RequestStore(root, project?.config.id ?? basename(root), evidence), root };
   }
 
@@ -699,7 +695,6 @@ function isLocalUrl(value: string): boolean {
   }
 }
 
-export async function startStdioServer(options: ServerOptions): Promise<void> {
-  const server = createServer(options);
-  await server.connect(new StdioServerTransport());
+export async function startStdioServer(options: ServerOptions, host: StdioHost = process): Promise<void> {
+  await serveStdio(createServer(options), host);
 }
